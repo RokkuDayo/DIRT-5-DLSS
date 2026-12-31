@@ -1,0 +1,10 @@
+const fs=require('fs'),read=p=>fs.readFileSync(p,'utf8').replaceAll('\r','');
+let a=read('Photo/CreatePipelineState_3893-4633.asm'),b=read('transform.ll');
+const inputs={},outputs=[];
+for(const m of b.matchAll(/%(\d+) = call float @dx.op.loadInput.f32\(i32 4, i32 (\d), i32 0, i8 (\d)/g)) inputs[m[1]]='%'+((+m[2]?1579:1559)+Number(m[3]));
+for(const m of b.matchAll(/call void @dx.op.storeOutput.f32\(.*?float %(\d+)/g))outputs.push('%gt'+m[1]);
+let code=b.split('define void @transform() {')[1].split('  call void @dx.op.storeOutput')[0].split('\n').filter(l=>!l.includes('loadInput')).join('\n').replace(/%(\d+)\b/g,(_,n)=>inputs[n]||'%gt'+n).replace('i8 2, i32 0, i32 0','i8 2, i32 3, i32 0').replace('i8 2, i32 1, i32 0','i8 2, i32 0, i32 0');
+if(outputs.length!=3||code.includes(' br ')||Object.keys(inputs).length!=6)throw Error('unexpected IR');
+a=a.slice(a.indexOf('target datalayout')).replace('!11 = !{!12, !13, !14}','!11 = !{!12, !13, !14, !33}').replace('%dx.types.Handle = type','%Controls = type { float, float, float, float, float }\n%dx.types.Handle = type')+'\n!33 = !{i32 3, %Controls* undef, !"", i32 4095, i32 0, i32 1, i32 20, null}\n';
+a=a.slice(0,a.indexOf('  %1582 ='))+code+'\n'+a.slice(a.indexOf('  %1628 =')).replace(/%(16\d\d)\b/g,(m,n)=>n>=1628?'%end'+n:n>=1625?outputs[n-1625]:m);
+fs.writeFileSync('preview.ll',a);

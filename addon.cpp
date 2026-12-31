@@ -6,6 +6,11 @@
 #include <MinHook.h>
 #include "dlaa.hpp"
 #include "motion-id.inc"
+#include "gt7.inc"
+#if __has_include("gt7-photo.inc")
+#include "gt7-photo.inc"
+#define DIRT5_PHOTO 1
+#endif
 
 #include <algorithm>
 #include <array>
@@ -105,7 +110,8 @@ struct __declspec(uuid("0BBF4C4A-891B-4F45-98CC-0F78BC13C5CB")) DeviceData {
     std::unordered_map<uint64_t, uint64_t> generations;
     std::unordered_map<uint64_t, Layout> layouts;
     std::unordered_set<uint64_t> taa_pipelines;
-    std::unordered_set<uint64_t> composite_pipelines;
+    std::unordered_map<uint64_t, pipeline> composite_pipelines;
+    std::unordered_set<uint64_t> photo_pipelines;
     std::unordered_map<command_queue*, QueueTrace> trace_queues;
     std::vector<std::shared_ptr<dirt5::Staging>> staging_pool;
     command_queue* dlaa_queue = nullptr;
@@ -127,7 +133,7 @@ struct __declspec(uuid("44C798D7-523C-4C7D-BAB9-2307F91738B1")) ListData {
     pipeline_layout graphics_layout{};
     std::array<descriptor_table, kMaxRootParameters> graphics_tables{};
     bool taa = false;
-    bool composite = false;
+    bool composite = false, using_gt7 = false, photo_preview = false;
     std::array<Transition, 32> barriers{};
     uint32_t barrier_count = 0;
     std::vector<std::variant<ConstantCopy, TaaConstants>> trace_commands;
@@ -140,6 +146,23 @@ struct __declspec(uuid("44C798D7-523C-4C7D-BAB9-2307F91738B1")) ListData {
 bool pass_through = false;
 bool trace_jitter = false;
 bool enable_dlaa = false;
+std::atomic_int gt7_grading_mode{0};
+constexpr std::array<int, 3> GradeWeights(int mode, int luminance, int saturation, int hue) {
+    if (mode == 2) return {luminance, saturation, hue};
+    if (mode == 1) return {0, 0, 0};
+    return {0, 100, 100};
+}
+static_assert(GradeWeights(0, 45, 60, 35) == std::array{0, 100, 100});
+static_assert(GradeWeights(1, 45, 60, 35) == std::array{0, 0, 0});
+static_assert(GradeWeights(2, 45, 60, 35) == std::array{45, 60, 35});
+std::atomic_int gt7_night100{70}, gt7_ev100{0}, gt7_grade{100}, gt7_sat{100}, gt7_hue{100};
+std::atomic_bool gt7_enabled{false};
+enum class ToneStatus { Waiting, Unsupported, Failed, Ready, Stock, GT7 };
+std::atomic<ToneStatus> tone_status{ToneStatus::Waiting};
+bool OriginalComposite(const shader_desc& shader) {
+    return shader.code && shader.code_size == 7795 &&
+        renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size) == kCompositeHash;
+}
 std::atomic_int sharpening{0};
 std::atomic_uint motion_view_range{0};
 std::atomic_int motion_blur{0};
@@ -200,7 +223,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS v1.14");
+    ImGui::TextUnformatted("DIRT 5 DLSS v1.20");
     if (ImGui::Combo("Anti-aliasing", &pending_settings.mode, modes, static_cast<int>(std::size(modes)))) {
         reshade::set_config_value(nullptr, kSettingsSection, "Mode", pending_settings.mode);
     }
@@ -215,6 +238,52 @@ void DrawSettings(effect_runtime*) {
     }
     ImGui::SetItemTooltip("Applies to DLAA and DLSS. Changing the model recreates the feature and resets its history.");
 
+    bool gt7 = gt7_enabled.load();
+    if (ImGui::Checkbox("GT7 tonemapper (SDR)", &gt7)) {
+        gt7_enabled.store(gt7);
+        reshade::set_config_value(nullptr, kSettingsSection, "GT7SDR", int(gt7));
+    }
+    ImGui::SetItemTooltip("Switches on the next composite draw. Uncheck for the original game shader.");
+    if (gt7) {
+        int grade = gt7_grade.load(), sat = gt7_sat.load(), hue = gt7_hue.load();
+        float night = static_cast<float>(gt7_night100.load()) * 0.01f;
+        float ev = static_cast<float>(gt7_ev100.load()) * 0.01f;
+        bool changed = ImGui::SliderFloat("Input exposure", &ev, -3.f, 3.f, "%.2f EV", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("0 EV keeps the previous GT7 calibration. -1.32 EV approximates 1x input.");
+        changed |= ImGui::SliderFloat("Auto night boost", &night, 0.f, 1.5f, "%.2f EV", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("Maximum lift in dark scenes. Fades out for bright lights. Set to 0 to disable.");
+        constexpr const char* modesLUT[]{"DIRT 5 Color Grading", "No Color Grading", "Custom"};
+        int gradingMode = gt7_grading_mode.load();
+        changed |= ImGui::Combo("Color grading", &gradingMode, modesLUT, 3);
+        if (gradingMode == 2) {
+            changed |= ImGui::SliderInt("LUT luminance", &grade, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SetItemTooltip("Brightness and contrast from the game LUT. Set all three to 0% to bypass grading.");
+            changed |= ImGui::SliderInt("LUT saturation", &sat, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SetItemTooltip("Strength of the LUT's change to colour intensity. 0% keeps the original saturation.");
+            changed |= ImGui::SliderInt("LUT hue", &hue, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SetItemTooltip("Strength of the LUT's colour shifts. 100% follows the graded hue.");
+        }
+        if (ImGui::Button("Reset GT7 controls")) { ev = 0.f; night = 0.70f; gradingMode = 0; changed = true; }
+        if (changed) {
+            const int value = std::clamp(static_cast<int>(std::lround(ev * 100.f)), -300, 300);
+            gt7_ev100.store(value);
+            const int boost = std::clamp(static_cast<int>(std::lround(night * 100.f)), 0, 150);
+            gt7_night100.store(boost);
+            reshade::set_config_value(nullptr, kSettingsSection, "GT7NightHundredths", boost);
+            gt7_grading_mode.store(gradingMode);
+            reshade::set_config_value(nullptr, kSettingsSection, "GT7GradingMode", gradingMode);
+            gt7_grade.store(grade);
+            gt7_sat.store(sat);
+            gt7_hue.store(hue);
+            reshade::set_config_value(nullptr, kSettingsSection, "GT7Saturation", sat);
+            reshade::set_config_value(nullptr, kSettingsSection, "GT7Hue", hue);
+            reshade::set_config_value(nullptr, kSettingsSection, "GT7ExposureHundredths", value);
+            reshade::set_config_value(nullptr, kSettingsSection, "GT7Grading", grade);
+        }
+    }
+    constexpr const char* states[]{"Waiting for game composite", "Unsupported output format - original",
+        "GT7 pipeline creation failed - original", "Waiting for first draw", "Original shader", "GT7 SDR shader"};
+    ImGui::Text("Composite: %s", states[static_cast<unsigned>(tone_status.load())]);
     int strength = sharpening.load(std::memory_order_relaxed);
     if (ImGui::SliderInt("Sharpening", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
         sharpening.store(strength, std::memory_order_relaxed);
@@ -322,7 +391,14 @@ template <class T> T* Native(resource object) {
 void InitDevice(device* dev) {
     if (dev->get_api() == device_api::d3d12) CreateData<DeviceData>(dev);
 }
-void DestroyDevice(device* dev) { DeleteData<DeviceData>(dev); }
+void DestroyDevice(device* dev) {
+    if (auto* data = Data<DeviceData>(dev)) {
+        auto remaining = std::move(data->composite_pipelines);
+        for (const auto& entry : remaining)
+            if (entry.second.handle) dev->destroy_pipeline(entry.second);
+    }
+    DeleteData<DeviceData>(dev);
+}
 void InitList(command_list* cmd) {
     if (!Data<DeviceData>(cmd->get_device())) return;
     CreateData<ListData>(cmd);
@@ -846,6 +922,23 @@ Layout ResolveLayout(uint32_t count, const pipeline_layout_param* params) {
     return result;
 }
 
+// Extend only the captured shared layout. Keep all existing root indices intact.
+bool ExtendComposite(device* dev, uint32_t& count, pipeline_layout_param*& params) {
+    if (!Data<DeviceData>(dev) || count != 6 || !params) return false;
+    const auto layout = ResolveLayout(count, params);
+    if (layout.bindings[kBatch].param != 0 || layout.bindings[kComposite0].param != 3 ||
+        layout.bindings[kComposite1].param != 3) return false;
+    thread_local std::vector<pipeline_layout_param> extended;
+    extended.assign(params, params + count);
+    constant_range controls{};
+    controls.dx_register_space = 4095;
+    controls.count = 5;
+    controls.visibility = shader_stage::pixel;
+    extended.emplace_back(controls);
+    params = extended.data();
+    ++count;
+    return true;
+}
 void InitLayout(device* dev, uint32_t count, const pipeline_layout_param* p, pipeline_layout layout) {
     auto* data = Data<DeviceData>(dev);
     if (!data) return;
@@ -887,21 +980,54 @@ bool CreatePipeline(device* dev, pipeline_layout layout, uint32_t count, const p
     return true;
 }
 
-void InitPipeline(device* dev, pipeline_layout, uint32_t count,
+// Retain the game's PSO verbatim. Build a second one once per compatible composite.
+pipeline MakeGT7(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* objects, uint32_t index, bool photo) {
+    format target = format::unknown;
+    for (uint32_t j=0; j<count; ++j)
+        if (objects[j].type == pipeline_subobject_type::render_target_formats && objects[j].count == 1 && objects[j].data)
+            target = *static_cast<const format*>(objects[j].data);
+    pipeline result{};
+    const bool supported = target == format::r8g8b8a8_unorm_srgb || target == format::r8g8b8a8_unorm;
+    if (supported) {
+        std::vector<pipeline_subobject> clone(objects, objects + count);
+        shader_desc ps{};
+        ps.code = kGT7PS;
+        ps.code_size = sizeof(kGT7PS);
+        if (photo) {
+#ifdef DIRT5_PHOTO
+            ps.code = kPhotoPS;
+            ps.code_size = sizeof(kPhotoPS);
+#else
+            return {};
+#endif
+        }
+        clone[index].data = &ps;
+        if (!dev->create_pipeline(layout, count, clone.data(), &result)) result = {};
+    }
+    tone_status.store(result.handle ? ToneStatus::Ready : supported ? ToneStatus::Failed : ToneStatus::Unsupported);
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "[GT7] %s target=%u variant=%s", photo ? "Photo 4534906A" : "Composite 41177900", static_cast<unsigned>(target),
+                  result.handle ? "ready" : supported ? "failed" : "unsupported");
+    reshade::log::message(reshade::log::level::info, msg);
+    return result;
+}
+void InitPipeline(device* dev, pipeline_layout layout, uint32_t count,
                   const pipeline_subobject* objects, pipeline pso) {
     auto* data = Data<DeviceData>(dev);
     if (!data) return;
     for (uint32_t i = 0; i < count; ++i) {
         if (objects[i].count != 1 || !objects[i].data ||
             (objects[i].type != pipeline_subobject_type::compute_shader &&
-             (!enable_dlaa || objects[i].type != pipeline_subobject_type::pixel_shader))) continue;
+             objects[i].type != pipeline_subobject_type::pixel_shader)) continue;
         const auto& shader = *static_cast<const shader_desc*>(objects[i].data);
         if (objects[i].type == pipeline_subobject_type::pixel_shader) {
-            if (shader.code && shader.code_size == 7795 &&
-                renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size) == kCompositeHash) {
+            const bool photo = shader.code && shader.code_size == 19439 &&
+                renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size) == 0x4534906Au;
+            if (photo || OriginalComposite(shader)) {
+                const auto variant = MakeGT7(dev, layout, count, objects, i, photo);
                 const std::scoped_lock lock(data->mutex);
-                data->composite_pipelines.insert(pso.handle);
-                reshade::log::message(reshade::log::level::info, "[Dirt5DLAA] Found HistoryToBackBufferPSMain 41177900.");
+                data->composite_pipelines.emplace(pso.handle, variant);
+                if (photo) data->photo_pipelines.insert(pso.handle);
             }
             continue;
         }
@@ -915,20 +1041,33 @@ void InitPipeline(device* dev, pipeline_layout, uint32_t count,
 
 void DestroyPipeline(device* dev, pipeline pso) {
     if (auto* data = Data<DeviceData>(dev)) {
-        const std::scoped_lock lock(data->mutex);
-        data->taa_pipelines.erase(pso.handle);
-        data->composite_pipelines.erase(pso.handle);
+        pipeline variant{};
+        {
+            const std::scoped_lock lock(data->mutex);
+            data->taa_pipelines.erase(pso.handle);
+            data->photo_pipelines.erase(pso.handle);
+            auto entry = data->composite_pipelines.extract(pso.handle);
+            if (entry) variant = entry.mapped();
+        }
+        if (variant.handle) dev->destroy_pipeline(variant);
     }
 }
 void BindPipeline(command_list* cmd, pipeline_stage stages, pipeline pso) {
     auto* list = Data<ListData>(cmd);
     if (!list) return;
     auto* data = Data<DeviceData>(cmd->get_device());
-    const std::scoped_lock lock(data->mutex);
-    if ((stages & pipeline_stage::compute_shader) != 0) list->taa = data->taa_pipelines.contains(pso.handle);
-    if (enable_dlaa && (stages & pipeline_stage::pixel_shader) != 0) {
-        list->composite = data->composite_pipelines.contains(pso.handle);
+    pipeline variant{};
+    {
+        const std::scoped_lock lock(data->mutex);
+        if ((stages & pipeline_stage::compute_shader) != 0) list->taa = data->taa_pipelines.contains(pso.handle);
+        if ((stages & pipeline_stage::pixel_shader) == 0) return;
+        const auto it = data->composite_pipelines.find(pso.handle);
+        list->composite = it != data->composite_pipelines.end();
+        list->photo_preview = list->composite && data->photo_pipelines.contains(pso.handle);
+        if (list->composite) variant = it->second;
     }
+    list->using_gt7 = variant.handle && gt7_enabled.load();
+    if (list->using_gt7) cmd->bind_pipeline(pipeline_stage::all_graphics, variant);
 }
 
 void SetLayout(ListData* list, pipeline_layout layout) {
@@ -1113,6 +1252,20 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
 bool FindComposite(command_list* cmd, uint32_t vertices, uint32_t instances, uint32_t first, uint32_t first_instance) {
     auto* list = Data<ListData>(cmd);
     if (!list || !list->composite || vertices != 3 || instances != 1 || first != 0 || first_instance != 0) return false;
+    if (list->using_gt7) {
+        const auto weights = GradeWeights(gt7_grading_mode.load(), gt7_grade.load(), gt7_sat.load(), gt7_hue.load());
+        const float controls[] = {std::exp2(static_cast<float>(gt7_ev100.load()) * 0.01f),
+                                  static_cast<float>(weights[0]) * 0.01f,
+                                  static_cast<float>(weights[1]) * 0.01f,
+                                  static_cast<float>(weights[2]) * 0.01f,
+                                  static_cast<float>(gt7_night100.load()) * 0.01f};
+        auto* graphics = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd->get_native()));
+        graphics->SetGraphicsRoot32BitConstants(6, 5, controls, 0);
+        tone_status.store(ToneStatus::GT7);
+    }
+    else if (tone_status.load() == ToneStatus::Ready || tone_status.load() == ToneStatus::GT7)
+        tone_status.store(ToneStatus::Stock);
+    if (!enable_dlaa || list->photo_preview) return false;
     auto* dev = cmd->get_device();
     auto* data = Data<DeviceData>(dev);
     const std::scoped_lock lock(data->mutex);
@@ -1267,6 +1420,7 @@ template <bool Register> void Events() {
     DIRT5_EVENT(destroy_resource, DestroyResource);
     DIRT5_EVENT(update_descriptor_tables, UpdateDescriptors);
     DIRT5_EVENT(copy_descriptor_tables, CopyDescriptors);
+    DIRT5_EVENT(create_pipeline_layout, ExtendComposite);
     DIRT5_EVENT(init_pipeline_layout, InitLayout);
     DIRT5_EVENT(destroy_pipeline_layout, DestroyLayout);
     DIRT5_EVENT(init_pipeline, InitPipeline);
@@ -1276,10 +1430,10 @@ template <bool Register> void Events() {
     DIRT5_EVENT(push_descriptors, BindRootDescriptors);
     DIRT5_EVENT(barrier, Barriers);
     DIRT5_EVENT(dispatch, Dispatch);
+    DIRT5_EVENT(draw, FindComposite);
     if (enable_dlaa) {
         DIRT5_EVENT(create_pipeline, CreatePipeline);
         DIRT5_EVENT(init_command_queue, InitDlaaQueue);
-        DIRT5_EVENT(draw, FindComposite);
     }
     if (trace_jitter || enable_dlaa) {
         DIRT5_EVENT(copy_buffer_region, RecordConstantCopy);
@@ -1304,6 +1458,25 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
         }
     }
     LoadSettings(dirt5::addon_directory);
+    int gt7 = 0;
+    reshade::get_config_value(nullptr, kSettingsSection, "GT7SDR", gt7);
+    int ev = 0, grade = 100, boost = 70;
+    reshade::get_config_value(nullptr, kSettingsSection, "GT7NightHundredths", boost);
+    gt7_night100.store(std::clamp(boost, 0, 150));
+    reshade::get_config_value(nullptr, kSettingsSection, "GT7ExposureHundredths", ev);
+    reshade::get_config_value(nullptr, kSettingsSection, "GT7Grading", grade);
+    gt7_ev100.store(std::clamp(ev, -300, 300));
+    gt7_grade.store(std::clamp(grade, 0, 100));
+    int sat = grade, hue = grade;
+    reshade::get_config_value(nullptr, kSettingsSection, "GT7Saturation", sat);
+    reshade::get_config_value(nullptr, kSettingsSection, "GT7Hue", hue);
+    gt7_sat.store(std::clamp(sat, 0, 100));
+    gt7_hue.store(std::clamp(hue, 0, 100));
+    int gradingMode = 0;
+    reshade::get_config_value(nullptr, kSettingsSection, "GT7GradingMode", gradingMode);
+    gt7_grading_mode.store(gradingMode >= 0 && gradingMode <= 2 ? gradingMode : 0);
+    gt7_enabled.store(gt7 == 1);
+    tone_status.store(ToneStatus::Waiting);
     motion_view_range.store(0, std::memory_order_relaxed);
     int exposure = 0;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlur", exposure);
@@ -1318,9 +1491,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     Events<true>();
     reshade::register_overlay(kSettingsTab, DrawSettings);
     reshade::log::message(reshade::log::level::info,
-        enable_dlaa ? "[Dirt5DLAA] Initialized v1.14 (automatic DLAA / DLSS)." :
-        pass_through ? "[Dirt5DLAA] Initialized v1.14 (experimental color pass-through)." :
-                       "[Dirt5DLAA] Initialized v1.14 (stock TAA).");
+        enable_dlaa ? "[Dirt5DLAA] Initialized v1.20 (automatic DLAA / DLSS)." :
+        pass_through ? "[Dirt5DLAA] Initialized v1.20 (experimental color pass-through)." :
+                       "[Dirt5DLAA] Initialized v1.20 (stock TAA).");
     if (enable_dlaa) {
         char line[96];
         std::snprintf(line, sizeof(line), "[Dirt5DLAA] Sharpening=%d (0-100).", sharpening.load(std::memory_order_relaxed));
@@ -1344,6 +1517,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon, HMODULE reshade
     }
     reshade::unregister_addon(addon, reshade_module);
 }
+
 
 
 
